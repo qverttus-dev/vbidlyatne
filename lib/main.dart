@@ -1095,16 +1095,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     }
   }
 
-  String _formatNotifTime(int ms) {
-    if (ms <= 0) return '';
-    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
-    final hh = dt.hour.toString().padLeft(2, '0');
-    final mm = dt.minute.toString().padLeft(2, '0');
-    final dd = dt.day.toString().padLeft(2, '0');
-    final mo = dt.month.toString().padLeft(2, '0');
-    return '$dd.$mo $hh:$mm';
-  }
-
   IconData _iconForNotifType(String type) {
     switch (type) {
       case 'message':
@@ -1235,23 +1225,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                     fontSize: 14,
                                   ),
                                 ),
-                                subtitle: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    if (n.body.isNotEmpty)
-                                      EmojiText(
+                                subtitle: n.body.isNotEmpty
+                                    ? EmojiText(
                                         n.body,
                                         maxLines: 2,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(fontSize: 13),
-                                      ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      _formatNotifTime(n.createdAtMs),
-                                      style: const TextStyle(fontSize: 11, color: Colors.grey),
-                                    ),
-                                  ],
-                                ),
+                                      )
+                                    : null,
                                 onTap: () async {
                                   NotificationService.instance.markRead(n.id);
                                   Navigator.pop(ctx);

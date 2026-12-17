@@ -14,7 +14,7 @@ import 'package:video_player/video_player.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 const String baseUrl = 'https://vbidlyatne.ru';
-const String currentAppVersion = '1.0.0';
+const String currentAppVersion = '1.0.1';
 const String githubRepo = 'qverttus-dev/vbidlyatne';
 
 final Map<String, ThemeData> appThemes = {
@@ -580,20 +580,117 @@ class ApiClient {
     return res;
   }
 
-  static Future<File> saveDownloadedFile(String fileName, List<int> bytes) async {
-    try {
-      final pubDir = Directory('/storage/emulated/0/Download');
-      if (await pubDir.exists()) {
-        final file = File('${pubDir.path}/$fileName');
-        await file.writeAsBytes(bytes);
-        return file;
-      }
-    } catch (_) {}
+  static const MethodChannel _mediaChannel =
+      MethodChannel('dev.qverttus.vbidlyatne/media');
 
+  static String _sanitizeFileName(String name) {
+    final cleaned = name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    return cleaned.isNotEmpty
+        ? cleaned
+        : 'file_${DateTime.now().millisecondsSinceEpoch}';
+  }
+
+  static String _mimeTypeForFileName(
+    String fileName, {
+    bool isImage = false,
+    bool isVideo = false,
+  }) {
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.mp4')) return 'video/mp4';
+    if (lower.endsWith('.mov')) return 'video/quicktime';
+    if (lower.endsWith('.webm')) return 'video/webm';
+    if (lower.endsWith('.mkv')) return 'video/x-matroska';
+    if (lower.endsWith('.mp3')) return 'audio/mpeg';
+    if (lower.endsWith('.m4a')) return 'audio/mp4';
+    if (lower.endsWith('.ogg')) return 'audio/ogg';
+    if (lower.endsWith('.wav')) return 'audio/wav';
+    if (lower.endsWith('.json')) return 'application/json';
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.txt')) return 'text/plain';
+    if (isVideo) return 'video/mp4';
+    if (isImage) return 'image/jpeg';
+    return 'application/octet-stream';
+  }
+
+  static Future<String> saveMediaToGallery(
+    String rawName,
+    List<int> bytes, {
+    bool isVideo = false,
+  }) async {
+    String cleanName = _sanitizeFileName(rawName);
+    final lower = cleanName.toLowerCase();
+    if (isVideo) {
+      if (!lower.endsWith('.mp4') &&
+          !lower.endsWith('.mov') &&
+          !lower.endsWith('.webm') &&
+          !lower.endsWith('.mkv')) {
+        cleanName = '$cleanName.mp4';
+      }
+    } else {
+      if (!lower.endsWith('.jpg') &&
+          !lower.endsWith('.jpeg') &&
+          !lower.endsWith('.png') &&
+          !lower.endsWith('.gif') &&
+          !lower.endsWith('.webp')) {
+        cleanName = '$cleanName.jpg';
+      }
+    }
+
+    final tempDir = await getTemporaryDirectory();
+    final tmpFile = File(
+      '${tempDir.path}/vb_tmp_${DateTime.now().millisecondsSinceEpoch}_$cleanName',
+    );
+    await tmpFile.writeAsBytes(bytes);
+    try {
+      final saved = await _mediaChannel.invokeMethod<String>(
+        'saveToMediaStore',
+        {
+          'sourcePath': tmpFile.path,
+          'fileName': cleanName,
+          'kind': isVideo ? 'video' : 'image',
+          'mimeType': _mimeTypeForFileName(
+            cleanName,
+            isImage: !isVideo,
+            isVideo: isVideo,
+          ),
+        },
+      );
+      if (saved == null || saved.isEmpty) {
+        throw Exception('Empty MediaStore path');
+      }
+      return saved;
+    } finally {
+      if (await tmpFile.exists()) {
+        await tmpFile.delete().catchError((_) => tmpFile);
+      }
+    }
+  }
+
+  static Future<File> saveDownloadedFile(String fileName, List<int> bytes) async {
+    final cleanName = _sanitizeFileName(fileName);
     final appDir = (await getExternalStorageDirectory()) ??
         await getApplicationDocumentsDirectory();
-    final file = File('${appDir.path}/$fileName');
+    final file = File('${appDir.path}/$cleanName');
     await file.writeAsBytes(bytes);
+
+    if (Platform.isAndroid) {
+      try {
+        await _mediaChannel.invokeMethod<String>(
+          'saveToMediaStore',
+          {
+            'sourcePath': file.path,
+            'fileName': cleanName,
+            'kind': 'download',
+            'mimeType': _mimeTypeForFileName(cleanName),
+          },
+        );
+      } catch (_) {}
+    }
+
     return file;
   }
 

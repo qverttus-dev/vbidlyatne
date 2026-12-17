@@ -1172,23 +1172,40 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
         final cached = await MediaCache.getOrFetch(item.url, widget.sessionCookie);
         if (cached != null) bytes = await cached.readAsBytes();
       }
-      if (bytes == null) {
+      if (bytes == null || bytes.isEmpty) {
         final res = await ApiClient.get(item.url, widget.sessionCookie);
         if (res.statusCode == 200) bytes = res.bodyBytes;
       }
-      if (bytes != null) {
-        final rawName = item.url.split('/').last.split('?').first;
+      if (bytes != null && bytes.isNotEmpty) {
+        final rawName = Uri.decodeFull(item.url.split('/').last.split('?').first);
         final safeName = rawName.isNotEmpty
             ? rawName
             : (item.isVideo
                 ? 'vb_video_${DateTime.now().millisecondsSinceEpoch}.mp4'
                 : 'vb_${DateTime.now().millisecondsSinceEpoch}.jpg');
-        final file = await ApiClient.saveDownloadedFile(safeName, bytes);
+        final savedPath = await ApiClient.saveMediaToGallery(
+          safeName,
+          bytes,
+          isVideo: item.isVideo,
+        );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(AppLocale.tr('Сохранено: ${file.path}', 'Saved: ${file.path}'))),
+            SnackBar(
+              content: Text(
+                AppLocale.tr(
+                  'Сохранено в Галерею: $savedPath',
+                  'Saved to Gallery: $savedPath',
+                ),
+              ),
+            ),
           );
         }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(AppLocale.tr('Не удалось скачать файл', 'Failed to download file')),
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {
