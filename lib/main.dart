@@ -134,6 +134,9 @@ class _VBidlyatneAppState extends State<VBidlyatneApp> {
     await prefs.remove('cfg_seen_wall_friends');
     await prefs.remove('cfg_seen_wall_post_ids');
     await prefs.remove('cfg_inapp_notifications');
+    await prefs.remove('cfg_pinned_conv_ids');
+    await prefs.remove('cfg_muted_conv_ids');
+    await OfflineCache.clearAll();
     await NotificationService.instance.reloadInbox(forceReloadPrefs: false);
     setState(() => _sessionCookie = null);
   }
@@ -1118,6 +1121,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
   Future<void> _openNotificationsSheet() async {
     await NotificationService.instance.reloadInbox(forceReloadPrefs: false);
+    await NotificationService.instance.markAllRead();
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
@@ -1130,7 +1134,6 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         builder: (ctx, scrollCtrl) => ValueListenableBuilder<List<AppNotificationItem>>(
           valueListenable: NotificationService.instance.inboxNotifier,
           builder: (context, items, _) {
-            final unreadCount = items.where((e) => !e.isRead).length;
             final accent = AppSettingsController.instance.effectiveAccentColor(context);
             return Column(
               children: [
@@ -1140,21 +1143,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     children: [
                       Expanded(
                         child: Text(
-                          AppLocale.tr(
-                            unreadCount > 0 ? 'Уведомления ($unreadCount)' : 'Уведомления',
-                            unreadCount > 0 ? 'Notifications ($unreadCount)' : 'Notifications',
-                          ),
+                          AppLocale.tr('Уведомления', 'Notifications'),
                           style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
                         ),
                       ),
-                      if (unreadCount > 0)
-                        TextButton.icon(
-                          onPressed: NotificationService.instance.markAllRead,
-                          icon: const Icon(Icons.done_all, size: 18),
-                          label: Text(
-                            AppLocale.tr('Прочитать все', 'Mark all read'),
-                          ),
-                        ),
                       if (items.isNotEmpty)
                         IconButton(
                           tooltip: AppLocale.tr('Очистить всё', 'Clear all'),

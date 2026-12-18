@@ -85,17 +85,23 @@ class NewsfeedTabState extends State<NewsfeedTab> {
   }
 
   final List<Map<String, dynamic>> _cachedRawPosts = [];
+  bool _lastFetchWasServerEmpty = false;
 
   Future<Map<String, dynamic>?> _fetchRawPostJson(
       {required int postId, required String direction}) async {
+    _lastFetchWasServerEmpty = false;
     final url = Uri.parse(
         '$baseUrl/pages/profile/newsfeed.php?action=get_post&post_id=$postId&direction=$direction');
     final response =
         await ApiClient.get(url.toString(), widget.sessionCookie, expectJson: true);
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
-      if (data is Map && data['error'] == null) {
-        return Map<String, dynamic>.from(data);
+      if (data is Map) {
+        if (data['error'] == null) {
+          return Map<String, dynamic>.from(data);
+        } else {
+          _lastFetchWasServerEmpty = true;
+        }
       }
     }
     return null;
@@ -162,6 +168,17 @@ class NewsfeedTabState extends State<NewsfeedTab> {
         }
         await _saveFeedCache();
         await preloadBatch(5);
+      } else if (_lastFetchWasServerEmpty) {
+        _cachedRawPosts.clear();
+        await OfflineCache.write('feed_posts', '[]');
+        if (mounted) {
+          setState(() {
+            posts.clear();
+            currentPage = 0;
+            errorText = null;
+            isInitialLoading = false;
+          });
+        }
       } else if (posts.isEmpty && mounted) {
         setState(() {
           errorText = AppLocale.tr('Не удалось загрузить ленту', 'Failed to load feed');
@@ -358,9 +375,19 @@ class NewsfeedTabState extends State<NewsfeedTab> {
 
         if (posts.isEmpty) {
           return Center(
-            child: ElevatedButton(
-              onPressed: loadInitialPost,
-              child: Text(AppLocale.tr('Обновить ленту', 'Refresh feed')),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  AppLocale.tr('Лента пока пуста', 'Feed is empty'),
+                  style: const TextStyle(color: Colors.grey),
+                ),
+                const SizedBox(height: 12),
+                ElevatedButton(
+                  onPressed: loadInitialPost,
+                  child: Text(AppLocale.tr('Обновить ленту', 'Refresh feed')),
+                ),
+              ],
             ),
           );
         }

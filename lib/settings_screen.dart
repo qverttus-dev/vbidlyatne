@@ -966,11 +966,69 @@ class NotificationService {
   static final NotificationService instance = NotificationService._();
 
   static const String _inboxPrefsKey = 'cfg_inapp_notifications';
+  static const String _pinnedConvsKey = 'cfg_pinned_conv_ids';
+  static const String _mutedConvsKey = 'cfg_muted_conv_ids';
   final ValueNotifier<List<AppNotificationItem>> inboxNotifier =
       ValueNotifier<List<AppNotificationItem>>([]);
 
   bool _checkingUpdates = false;
   int? activeChatConversationId;
+
+  Future<List<int>> getPinnedConversationIds() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_pinnedConvsKey) ?? [])
+        .map((e) => int.tryParse(e) ?? 0)
+        .where((e) => e > 0)
+        .toList();
+  }
+
+  Future<bool> togglePinConversation(int convId) async {
+    if (convId <= 0) return false;
+    final prefs = await SharedPreferences.getInstance();
+    final list = List<String>.from(prefs.getStringList(_pinnedConvsKey) ?? []);
+    final key = '$convId';
+    final bool pinned;
+    if (list.contains(key)) {
+      list.remove(key);
+      pinned = false;
+    } else {
+      list.insert(0, key);
+      pinned = true;
+    }
+    await prefs.setStringList(_pinnedConvsKey, list);
+    return pinned;
+  }
+
+  Future<Set<int>> getMutedConversationIds() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_mutedConvsKey) ?? [])
+        .map((e) => int.tryParse(e) ?? 0)
+        .where((e) => e > 0)
+        .toSet();
+  }
+
+  Future<bool> isConversationMuted(int convId) async {
+    if (convId <= 0) return false;
+    final muted = await getMutedConversationIds();
+    return muted.contains(convId);
+  }
+
+  Future<bool> toggleMuteConversation(int convId) async {
+    if (convId <= 0) return false;
+    final prefs = await SharedPreferences.getInstance();
+    final list = List<String>.from(prefs.getStringList(_mutedConvsKey) ?? []);
+    final key = '$convId';
+    final bool muted;
+    if (list.contains(key)) {
+      list.remove(key);
+      muted = false;
+    } else {
+      list.add(key);
+      muted = true;
+    }
+    await prefs.setStringList(_mutedConvsKey, list);
+    return muted;
+  }
 
   Future<void> init() async {
     await reloadInbox(forceReloadPrefs: false);
@@ -1092,6 +1150,7 @@ class NotificationService {
     final convId = int.tryParse(
         (data['conversation_id'] ?? event['conversation_id'] ?? '').toString());
     if (convId != null && convId == activeChatConversationId) return;
+    if (convId != null && await isConversationMuted(convId)) return;
 
     final prefs = await SharedPreferences.getInstance();
     final myUid = prefs.getString('cfg_my_user_id') ?? '';
@@ -1198,6 +1257,7 @@ class NotificationService {
       final data = jsonDecode(res.body);
       if (data is! Map || data['conversations'] is! List) return;
 
+      final mutedIds = (prefs.getStringList(_mutedConvsKey) ?? []).toSet();
       final prevRaw = prefs.getString('cfg_bg_conv_state');
       final isFirstSeed = prevRaw == null;
       final Map<String, dynamic> prevState =
@@ -1217,6 +1277,7 @@ class NotificationService {
 
         if (isFirstSeed) continue;
         if (convIdInt == activeChatConversationId) continue;
+        if (mutedIds.contains(convId)) continue;
         if (unread <= 0) continue;
         if (myUserId.isNotEmpty && senderId == myUserId) continue;
 
@@ -1510,17 +1571,30 @@ class NotificationService {
         final prevSet = (prevRaw ?? []).toSet();
         final currentKeys = <String>[];
 
-        for (final reqItem in doc.querySelectorAll('.request-item, .friend-request')) {
+        final reqElements = <dynamic>[
+          ...doc.querySelectorAll('.request-item, .friend-request'),
+          ...doc.querySelectorAll('.friend-item').where((item) =>
+              item.querySelector(
+                'form[action*="process_friend_request"], button[name="accept_friend"]',
+              ) !=
+              null),
+        ];
+
+        for (final reqItem in reqElements) {
           final nameEl = reqItem.querySelector('.friend-name, strong, a');
           final linkEl = reqItem.querySelector('a[href*="user_id="]');
           final href = linkEl?.attributes['href'] ?? '';
-          final uid = href.contains('user_id=')
-              ? href.split('user_id=').last.split('&').first
-              : '';
+          final uidInput =
+              reqItem.querySelector('input[name="user_id"]')?.attributes['value'] ?? '';
+          final uid = uidInput.isNotEmpty
+              ? uidInput
+              : (href.contains('user_id=')
+                  ? href.split('user_id=').last.split('&').first
+                  : '');
           final reqId =
               reqItem.querySelector('input[name="request_id"]')?.attributes['value'] ?? uid;
           final key = reqId.isNotEmpty ? reqId : uid;
-          if (key.isEmpty) continue;
+          if (key.isEmpty || currentKeys.contains(key)) continue;
 
           currentKeys.add(key);
           if (!firstSeed && !prevSet.contains(key)) {
@@ -1550,6 +1624,12 @@ class NotificationService {
       if (notifyWall) {
         final friends = <MapEntry<String, String>>[];
         for (final item in doc.querySelectorAll('.friend-item')) {
+          if (item.querySelector(
+                'form[action*="process_friend_request"], button[name="accept_friend"]',
+              ) !=
+              null) {
+            continue;
+          }
           final nameEl = item.querySelector('.friend-name');
           final linkEl = item.querySelector('a[href*="user_id="], a');
           final href = linkEl?.attributes['href'] ?? '';

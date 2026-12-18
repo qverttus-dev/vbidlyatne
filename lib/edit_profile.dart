@@ -1,7 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:html/parser.dart' as html_parser;
+import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'app_config.dart';
 import 'feed_tab.dart';
 
@@ -169,6 +172,171 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
           Navigator.pop(context, true);
         }
         return;
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppLocale.tr('Ошибка: $e', 'Error: $e'))),
+        );
+      }
+    }
+    if (mounted) setState(() => _isSaving = false);
+  }
+
+  Future<void> _deleteAccount() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedEmail = (prefs.getString('saved_email') ?? '').trim();
+    final email = savedEmail.isNotEmpty ? savedEmail : _emailCtrl.text.trim();
+    final savedPass = prefs.getString('saved_password') ?? '';
+
+    if (!mounted) return;
+    final passCtrl = TextEditingController(text: savedPass);
+    final emailCtrl = TextEditingController(text: email);
+    bool obscure = true;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: Text(AppLocale.tr('Удалить аккаунт?', 'Delete account?')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                AppLocale.tr(
+                  'Действие необратимо. Введите пароль для подтверждения:',
+                  'This action cannot be undone. Enter your password to confirm:',
+                ),
+              ),
+              if (email.isEmpty) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: InputDecoration(
+                    labelText: AppLocale.tr('Email или логин', 'Email or login'),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              TextField(
+                controller: passCtrl,
+                obscureText: obscure,
+                decoration: InputDecoration(
+                  labelText: AppLocale.tr('Пароль', 'Password'),
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                  suffixIcon: IconButton(
+                    icon: Icon(obscure ? Icons.visibility : Icons.visibility_off),
+                    onPressed: () => setDlgState(() => obscure = !obscure),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(AppLocale.tr('Отмена', 'Cancel')),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(
+                AppLocale.tr('Удалить навсегда', 'Delete forever'),
+                style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final loginEmail = emailCtrl.text.trim();
+    final password = passCtrl.text;
+    passCtrl.dispose();
+    emailCtrl.dispose();
+
+    if (confirmed != true) return;
+    if (loginEmail.isEmpty || password.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              AppLocale.tr('Укажите email и пароль', 'Enter email and password'),
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    setState(() => _isSaving = true);
+    try {
+      final loginRes = await http.post(
+        Uri.parse('$baseUrl/pages/api/v1/auth/login.php'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'email': loginEmail, 'password': password}),
+      );
+
+      final loginJson = jsonDecode(loginRes.body);
+      final token = (loginJson['token'] ??
+              loginJson['access_token'] ??
+              loginJson['auth_token'] ??
+              (loginJson['data'] is Map ? loginJson['data']['token'] : null))
+          ?.toString();
+
+      if (loginRes.statusCode != 200 || token == null || token.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                loginJson['error']?.toString() ??
+                    AppLocale.tr('Неверный пароль или ошибка входа', 'Wrong password or login error'),
+              ),
+            ),
+          );
+        }
+        if (mounted) setState(() => _isSaving = false);
+        return;
+      }
+
+      final delRes = await http.post(
+        Uri.parse('$baseUrl/pages/api/v1/profile/delete.php'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode({'password': password}),
+      );
+
+      final delJson = jsonDecode(delRes.body);
+      if (delRes.statusCode == 200 && delJson['ok'] == true) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                delJson['message']?.toString() ??
+                    AppLocale.tr('Аккаунт удалён', 'Account deleted'),
+              ),
+            ),
+          );
+          Navigator.pop(context, 'deleted');
+        }
+        return;
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              delJson['error']?.toString() ??
+                  AppLocale.tr('Не удалось удалить аккаунт', 'Failed to delete account'),
+            ),
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {
@@ -357,6 +525,25 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                                 ),
                               )
                             : Text(AppLocale.tr('Сохранить изменения', 'Save changes')),
+                      ),
+                    ),
+                    const SizedBox(height: 24),
+                    const Divider(),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 46,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.red,
+                          backgroundColor: Colors.red.withValues(alpha: 0.08),
+                          side: BorderSide(color: Colors.red.withValues(alpha: 0.45)),
+                        ),
+                        onPressed: _isSaving ? null : _deleteAccount,
+                        icon: const Icon(Icons.delete_forever_outlined, color: Colors.red),
+                        label: Text(
+                          AppLocale.tr('Удалить аккаунт', 'Delete account'),
+                          style: const TextStyle(color: Colors.red, fontWeight: FontWeight.w600),
+                        ),
                       ),
                     ),
                   ],

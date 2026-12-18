@@ -69,31 +69,49 @@ class FriendsTabState extends State<FriendsTab> {
         friends.clear();
         requests.clear();
         final doc = html_parser.parse(res.body);
+        final seenReqIds = <String>{};
+
+        void addReq(dynamic el) {
+          final nameEl = el.querySelector('.friend-name, strong, a');
+          final imgEl = el.querySelector('img');
+          final linkEl = el.querySelector('a[href*="user_id="]');
+          final href = linkEl?.attributes['href'] ?? '';
+          final uidInput =
+              el.querySelector('input[name="user_id"]')?.attributes['value'] ?? '';
+          final id = uidInput.isNotEmpty
+              ? uidInput
+              : (href.contains('user_id=')
+                  ? href.split('user_id=').last.split('&').first
+                  : '');
+          final reqId =
+              el.querySelector('input[name="request_id"]')?.attributes['value'] ?? id;
+          final name = nameEl?.text.trim() ?? '';
+          if (name.isNotEmpty && id.isNotEmpty && seenReqIds.add(id)) {
+            requests.add({
+              'id': id,
+              'reqId': reqId,
+              'name': name,
+              'avatar': fixUrl(imgEl?.attributes['src']),
+            });
+          }
+        }
 
         if (widget.userId == null) {
           for (final reqItem in doc.querySelectorAll('.request-item, .friend-request')) {
-            final nameEl = reqItem.querySelector('.friend-name, strong, a');
-            final imgEl = reqItem.querySelector('img');
-            final linkEl = reqItem.querySelector('a[href*="user_id="]');
-            final href = linkEl?.attributes['href'] ?? '';
-            final id = href.contains('user_id=')
-                ? href.split('user_id=').last.split('&').first
-                : '';
-            final reqId =
-                reqItem.querySelector('input[name="request_id"]')?.attributes['value'] ?? id;
-
-            if (nameEl != null && id.isNotEmpty) {
-              requests.add({
-                'id': id,
-                'reqId': reqId,
-                'name': nameEl.text.trim(),
-                'avatar': fixUrl(imgEl?.attributes['src']),
-              });
-            }
+            addReq(reqItem);
           }
         }
 
         for (final item in doc.querySelectorAll('.friend-item')) {
+          final isIncomingReq = item.querySelector(
+                'form[action*="process_friend_request"], button[name="accept_friend"], button[name="reject_friend"]',
+              ) !=
+              null;
+          if (isIncomingReq) {
+            if (widget.userId == null) addReq(item);
+            continue;
+          }
+
           final nameEl = item.querySelector('.friend-name');
           final imgEl = item.querySelector('img');
           final linkEl = item.querySelector('a');
@@ -124,13 +142,14 @@ class FriendsTabState extends State<FriendsTab> {
 
   Future<void> handleRequest(String userId, String reqId, bool accept) async {
     try {
+      final targetUid = userId.isNotEmpty ? userId : reqId;
       await ApiClient.post(
-        '$baseUrl/pages/profile/friends.php',
+        '$baseUrl/pages/profile/process_friend_request.php',
         widget.sessionCookie,
         body: {
-          'request_id': reqId,
-          'friend_id': userId,
-          if (accept) 'accept_request': '1' else 'decline_request': '1',
+          'user_id': targetUid,
+          'redirect_url': '/pages/profile/friends.php',
+          if (accept) 'accept_friend': '1' else 'reject_friend': '1',
         },
       );
       loadFriends();
@@ -219,33 +238,89 @@ class FriendsTabState extends State<FriendsTab> {
                   ),
                 ),
                 for (final r in requests)
-                  ListTile(
-                    leading: _avatarTile(r['avatar'] ?? ''),
-                    title: EmojiText(
-                      r['name'] ?? '',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          icon: const Icon(Icons.check_circle, color: Colors.green),
-                          onPressed: () => handleRequest(r['id']!, r['reqId']!, true),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.cancel, color: Colors.red),
-                          onPressed: () => handleRequest(r['id']!, r['reqId']!, false),
-                        ),
-                      ],
-                    ),
-                    onTap: () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (ctx) => Scaffold(
-                          appBar: AppBar(
-                            title: Text(r['name'] ?? AppLocale.tr('Профиль', 'Profile')),
+                  Card(
+                    margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (ctx) => Scaffold(
+                            appBar: AppBar(
+                              title: Text(r['name'] ?? AppLocale.tr('Профиль', 'Profile')),
+                            ),
+                            body: ProfileTab(sessionCookie: widget.sessionCookie, userId: r['id']),
                           ),
-                          body: ProfileTab(sessionCookie: widget.sessionCookie, userId: r['id']),
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                _avatarTile(r['avatar'] ?? ''),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      EmojiText(
+                                        r['name'] ?? '',
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: 15,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        AppLocale.tr('Хочет добавить вас в друзья', 'Wants to add you as a friend'),
+                                        style: const TextStyle(fontSize: 12, color: Colors.grey),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: ElevatedButton.icon(
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: Colors.green.shade600,
+                                      foregroundColor: Colors.white,
+                                      padding: const EdgeInsets.symmetric(vertical: 8),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                    ),
+                                    icon: const Icon(Icons.check, size: 18),
+                                    label: Text(AppLocale.tr('Принять', 'Accept')),
+                                    onPressed: () => handleRequest(r['id']!, r['reqId']!, true),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: Colors.red,
+                                      backgroundColor: Colors.red.withValues(alpha: 0.08),
+                                      side: BorderSide(color: Colors.red.withValues(alpha: 0.45)),
+                                      padding: const EdgeInsets.symmetric(vertical: 8),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                    ),
+                                    icon: const Icon(Icons.close, size: 18),
+                                    label: Text(AppLocale.tr('Отклонить', 'Decline')),
+                                    onPressed: () => handleRequest(r['id']!, r['reqId']!, false),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
                       ),
                     ),

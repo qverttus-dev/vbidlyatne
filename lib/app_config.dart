@@ -14,7 +14,7 @@ import 'package:video_player/video_player.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 const String baseUrl = 'https://vbidlyatne.ru';
-const String currentAppVersion = '1.0.1';
+const String currentAppVersion = '1.0.2';
 const String githubRepo = 'qverttus-dev/vbidlyatne';
 
 final Map<String, ThemeData> appThemes = {
@@ -750,10 +750,35 @@ class ApiClient {
         return;
       }
 
-      final apkAsset = assets.cast<Map<String, dynamic>?>().firstWhere(
-            (a) => (a?['name']?.toString().toLowerCase() ?? '').endsWith('.apk'),
-            orElse: () => null,
-          );
+      final ver = Platform.version.toLowerCase();
+      String preferredAbi = '';
+      if (ver.contains('arm64') || ver.contains('aarch64')) {
+        preferredAbi = 'arm64-v8a';
+      } else if (ver.contains('x86_64') || ver.contains('x64')) {
+        preferredAbi = 'x86_64';
+      } else if (ver.contains('arm')) {
+        preferredAbi = 'armeabi-v7a';
+      }
+
+      final apkList = assets
+          .cast<Map<String, dynamic>?>()
+          .where((a) => (a?['name']?.toString().toLowerCase() ?? '').endsWith('.apk'))
+          .toList();
+
+      Map<String, dynamic>? apkAsset;
+      if (preferredAbi.isNotEmpty) {
+        apkAsset = apkList.firstWhere(
+          (a) => (a?['name']?.toString().toLowerCase() ?? '').contains(preferredAbi),
+          orElse: () => null,
+        );
+      }
+      apkAsset ??= apkList.firstWhere(
+        (a) {
+          final n = a?['name']?.toString().toLowerCase() ?? '';
+          return !n.contains('arm64') && !n.contains('armeabi') && !n.contains('x86');
+        },
+        orElse: () => apkList.isNotEmpty ? apkList.first : null,
+      );
       final apkUrl = apkAsset?['browser_download_url']?.toString() ?? '';
       if (apkUrl.isEmpty || !context.mounted) return;
 
@@ -1418,6 +1443,18 @@ class OfflineCache {
       if (await f.exists()) return await f.readAsString();
     } catch (_) {}
     return null;
+  }
+
+  static Future<void> clearAll() async {
+    try {
+      final dirPath = await _ensureDir();
+      final dir = Directory(dirPath);
+      if (await dir.exists()) {
+        await for (final entity in dir.list()) {
+          await entity.delete(recursive: true).catchError((_) => entity);
+        }
+      }
+    } catch (_) {}
   }
 }
 

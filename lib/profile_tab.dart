@@ -26,6 +26,7 @@ bool isLoading = true;
 bool isSendingPost = false;
 bool isFriend = false;
 bool isRequestSent = false;
+bool hasIncomingRequest = false;
 bool isWallPrivate = false;
 String name = '';
 String avatarUrl = '';
@@ -97,6 +98,7 @@ Future loadProfile() async {
             totalGroupsCount = int.tryParse(data['totalGroupsCount']?.toString() ?? '0') ?? 0;
             isFriend = data['isFriend'] == true;
             isRequestSent = data['isRequestSent'] == true;
+            hasIncomingRequest = data['hasIncomingRequest'] == true;
             isWallPrivate = data['isWallPrivate'] == true;
             infoRows
               ..clear()
@@ -136,21 +138,58 @@ Future loadProfile() async {
       _safeGetBody(url),
       _safeGetBody(friendsUrl),
       _safeGetBody(groupsUrl),
+      if (widget.userId != null)
+        _safeGetBody('$baseUrl/pages/profile/friends.php')
+      else
+        Future<String?>.value(null),
     ]);
 
     final profileBody = bodies[0];
     final friendsBody = bodies[1];
     final groupsBody = bodies[2];
+    final myFriendsBody = bodies[3];
 
     if (friendsBody != null) {
       final fDoc = html_parser.parse(friendsBody);
-      totalFriendsCount = fDoc.querySelectorAll('.friend-item').length;
+      totalFriendsCount = fDoc
+          .querySelectorAll('.friend-item')
+          .where((item) =>
+              item.querySelector(
+                'form[action*="process_friend_request"], button[name="accept_friend"]',
+              ) ==
+              null)
+          .length;
     }
     if (groupsBody != null) {
       final gDoc = html_parser.parse(groupsBody);
       totalGroupsCount = gDoc
           .querySelectorAll('.groups-list:not(#public-groups-list) .group-card')
           .length;
+    }
+
+    bool incomingFromFriendsPage = false;
+    if (widget.userId != null && myFriendsBody != null) {
+      final myDoc = html_parser.parse(myFriendsBody);
+      for (final item in myDoc.querySelectorAll('.friend-item')) {
+        final isReq = item.querySelector(
+              'form[action*="process_friend_request"], button[name="accept_friend"]',
+            ) !=
+            null;
+        if (!isReq) continue;
+        final uidInput =
+            item.querySelector('input[name="user_id"]')?.attributes['value'] ?? '';
+        final href =
+            item.querySelector('a[href*="user_id="]')?.attributes['href'] ?? '';
+        final uid = uidInput.isNotEmpty
+            ? uidInput
+            : (href.contains('user_id=')
+                ? href.split('user_id=').last.split('&').first
+                : '');
+        if (uid == widget.userId) {
+          incomingFromFriendsPage = true;
+          break;
+        }
+      }
     }
 
     if (profileBody != null) {
@@ -160,6 +199,7 @@ Future loadProfile() async {
       wallPosts.clear();
       isFriend = false;
       isRequestSent = false;
+      hasIncomingRequest = false;
       isWallPrivate = false;
 
       final resBody = profileBody;
@@ -167,9 +207,17 @@ Future loadProfile() async {
       final imgEl = doc.querySelector('.avatar-block img');
       if (imgEl != null) avatarUrl = fixUrl(imgEl.attributes['src']);
       if (resBody.contains('Вы друзья')) isFriend = true;
-      if (resBody.contains('Запрос на дружбу отправлен') ||
-          resBody.contains('Заявка отправлена')) {
-        isRequestSent = true;
+      if (!isFriend) {
+        final hasAcceptForm = doc.querySelector(
+              'form[action*="process_friend_request"], button[name="accept_friend"]',
+            ) !=
+            null;
+        if (hasAcceptForm || incomingFromFriendsPage) {
+          hasIncomingRequest = true;
+        } else if (resBody.contains('Запрос на дружбу отправлен') ||
+            resBody.contains('Заявка отправлена')) {
+          isRequestSent = true;
+        }
       }
       if (resBody.contains('Стена доступна только друзьям')) isWallPrivate = true;
       final labels = doc.querySelectorAll('.info-label');
@@ -247,6 +295,7 @@ Future loadProfile() async {
           'totalGroupsCount': totalGroupsCount,
           'isFriend': isFriend,
           'isRequestSent': isRequestSent,
+          'hasIncomingRequest': hasIncomingRequest,
           'isWallPrivate': isWallPrivate,
           'infoRows': infoRows,
           'profileFriends': profileFriends,
@@ -260,6 +309,33 @@ Future loadProfile() async {
   }
   if (mounted) setState(() => isLoading = false);
 }
+
+Future<void> respondFriendRequest(bool accept) async {
+    if (widget.userId == null) return;
+    try {
+      await ApiClient.post(
+        '$baseUrl/pages/profile/process_friend_request.php',
+        widget.sessionCookie,
+        body: {
+          'user_id': widget.userId!,
+          'redirect_url': '/pages/profile/index.php?user_id=${widget.userId!}',
+          if (accept) 'accept_friend': '1' else 'reject_friend': '1',
+        },
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(accept
+                ? AppLocale.tr('Заявка в друзья принята', 'Friend request accepted')
+                : AppLocale.tr('Заявка в друзья отклонена', 'Friend request declined')),
+          ),
+        );
+      }
+      loadProfile();
+    } catch (e) {
+      debugPrint('$e');
+    }
+  }
 
 Future addFriendAction() async {
     if (widget.userId == null) return;
@@ -561,6 +637,10 @@ MaterialPageRoute(
 builder: (ctx) => EditProfileScreen(sessionCookie: widget.sessionCookie),
 ),
 );
+if (updated == 'deleted') {
+  widget.onLogout?.call();
+  return;
+}
 if (updated == true) loadProfile();
 },
 ),
@@ -608,29 +688,130 @@ userId: widget.userId,
 ),
 ),
 ),
-if (isFriend)
-ElevatedButton.icon(
-style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade700),
-icon: const Icon(Icons.person_remove, color: Colors.white),
-label: Text(AppLocale.tr('Удалить из друзей', 'Remove friend'), style: const TextStyle(color: Colors.white)),
-onPressed: removeFriendFromProfile,
-)
-else
-ElevatedButton.icon(
-icon: Icon(isRequestSent ? Icons.hourglass_top : Icons.person_add),
-label: Text(isRequestSent
-    ? AppLocale.tr('Заявка отправлена', 'Request sent')
-    : AppLocale.tr('Добавить в друзья', 'Add friend')),
-onPressed: isRequestSent ? null : addFriendAction,
-),
-ElevatedButton.icon(
-icon: const Icon(Icons.message),
-label: Text(AppLocale.tr('Написать', 'Message')),
-onPressed: openOrCreateChat,
-),
 ],
 ],
 ),
+if (widget.userId != null) ...[
+  const SizedBox(height: 12),
+  if (hasIncomingRequest)
+    Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(AppSettingsController.instance.cornerRadius),
+        border: Border.all(
+          color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.25),
+        ),
+      ),
+      child: Column(
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.person_add_alt_1, size: 18, color: Theme.of(context).colorScheme.primary),
+              const SizedBox(width: 6),
+              Text(
+                AppLocale.tr('Хочет добавить вас в друзья', 'Sent you a friend request'),
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.green.shade600,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  icon: const Icon(Icons.check, size: 18),
+                  label: Text(AppLocale.tr('Принять', 'Accept')),
+                  onPressed: () => respondFriendRequest(true),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.red,
+                    backgroundColor: Colors.red.withValues(alpha: 0.08),
+                    side: BorderSide(color: Colors.red.withValues(alpha: 0.45)),
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  icon: const Icon(Icons.close, size: 18),
+                  label: Text(AppLocale.tr('Отклонить', 'Decline')),
+                  onPressed: () => respondFriendRequest(false),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 11),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              icon: const Icon(Icons.message, size: 18),
+              label: Text(AppLocale.tr('Написать', 'Message')),
+              onPressed: openOrCreateChat,
+            ),
+          ),
+        ],
+      ),
+    )
+  else
+    Row(
+      children: [
+        Expanded(
+          child: isFriend
+              ? ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.red.shade700,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                  ),
+                  icon: const Icon(Icons.person_remove, size: 18),
+                  label: Text(AppLocale.tr('Удалить из друзей', 'Remove friend')),
+                  onPressed: removeFriendFromProfile,
+                )
+              : ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                  ),
+                  icon: Icon(isRequestSent ? Icons.hourglass_top : Icons.person_add, size: 18),
+                  label: Text(isRequestSent
+                      ? AppLocale.tr('Заявка отправлена', 'Request sent')
+                      : AppLocale.tr('Добавить в друзья', 'Add friend')),
+                  onPressed: isRequestSent ? null : addFriendAction,
+                ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 11),
+            ),
+            icon: const Icon(Icons.message, size: 18),
+            label: Text(AppLocale.tr('Написать', 'Message')),
+            onPressed: openOrCreateChat,
+          ),
+        ),
+      ],
+    ),
+],
 const SizedBox(height: 16),
 Card(
 shape: RoundedRectangleBorder(

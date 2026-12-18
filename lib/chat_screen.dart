@@ -59,7 +59,19 @@ class ChatScreenState extends State<ChatScreen> {
   final msgController = TextEditingController();
   final scrollController = ScrollController();
   final AudioPlayer voicePlayer = AudioPlayer();
-  String? playingVoiceUrl;
+  String? activeVoiceUrl;
+  bool isVoicePlaying = false;
+  Duration voicePosition = Duration.zero;
+  Duration voiceDuration = Duration.zero;
+  final Map<String, Duration> _voiceDurations = {};
+  final List<String> _voiceProbeQueue = [];
+  bool _probingVoices = false;
+  bool _disposedChat = false;
+  AudioPlayer? _voiceProbePlayer;
+  StreamSubscription<Duration>? _voicePosSub;
+  StreamSubscription<Duration>? _voiceDurSub;
+  StreamSubscription<PlayerState>? _voiceStateSub;
+  StreamSubscription<void>? _voiceCompleteSub;
 
   List<File> attachedFiles = [];
   Timer? pollTimer;
@@ -236,8 +248,25 @@ class ChatScreenState extends State<ChatScreen> {
     super.initState();
     scrollController.addListener(_onChatScroll);
     NotificationService.instance.activeChatConversationId = widget.conversationId;
-    voicePlayer.onPlayerComplete.listen((_) {
-      if (mounted) setState(() => playingVoiceUrl = null);
+    _voicePosSub = voicePlayer.onPositionChanged.listen((d) {
+      if (mounted) setState(() => voicePosition = d);
+    });
+    _voiceDurSub = voicePlayer.onDurationChanged.listen((d) {
+      if (d > Duration.zero && activeVoiceUrl != null) {
+        _voiceDurations[activeVoiceUrl!] = d;
+      }
+      if (mounted) setState(() => voiceDuration = d);
+    });
+    _voiceStateSub = voicePlayer.onPlayerStateChanged.listen((st) {
+      if (mounted) setState(() => isVoicePlaying = st == PlayerState.playing);
+    });
+    _voiceCompleteSub = voicePlayer.onPlayerComplete.listen((_) {
+      if (mounted) {
+        setState(() {
+          isVoicePlaying = false;
+          voicePosition = Duration.zero;
+        });
+      }
     });
     
     loadChatHtml();
@@ -275,6 +304,12 @@ class ChatScreenState extends State<ChatScreen> {
     VbWebSocketService.instance.leaveConversation(widget.conversationId);
     pollTimer?.cancel();
     _recordTimer?.cancel();
+    _disposedChat = true;
+    _voicePosSub?.cancel();
+    _voiceDurSub?.cancel();
+    _voiceStateSub?.cancel();
+    _voiceCompleteSub?.cancel();
+    _voiceProbePlayer?.dispose();
     _audioRecorder.dispose();
     voicePlayer.dispose();
     _draftSaveTimer?.cancel();
@@ -335,6 +370,221 @@ class ChatScreenState extends State<ChatScreen> {
     return '${dt.day} $mName';
   }
 
+  void _appendUniqueMessage(Map<String, dynamic> entry) {
+    final id = int.tryParse(entry['id']?.toString() ?? '0') ?? 0;
+    if (id > 0 &&
+        messages.any((m) => (int.tryParse(m['id']?.toString() ?? '0') ?? 0) == id)) {
+      return;
+    }
+    messages.add(entry);
+  }
+
+  Future<void> _showMessageActions(Map<String, dynamic> m) async {
+    final msgId = int.tryParse(m['id']?.toString() ?? '0') ?? 0;
+    final isMine = m['isMine'] == true;
+    final txt = (m['content']?.toString() ?? '').trim();
+    if (txt.isEmpty && !(isMine && msgId > 0)) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (txt.isNotEmpty)
+              ListTile(
+                leading: const Icon(Icons.copy),
+                title: Text(AppLocale.tr('Копировать текст', 'Copy text')),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  Clipboard.setData(ClipboardData(text: txt));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(AppLocale.tr('Текст скопирован', 'Text copied')),
+                      duration: const Duration(seconds: 2),
+                    ),
+                  );
+                },
+              ),
+            if (isMine && msgId > 0) ...[
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: Text(AppLocale.tr('Изменить', 'Edit')),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _showEditMessageDialog(m);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: Colors.red),
+                title: Text(
+                  AppLocale.tr('Удалить', 'Delete'),
+                  style: const TextStyle(color: Colors.red),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _deleteMessage(msgId);
+                },
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showEditMessageDialog(Map<String, dynamic> m) async {
+    final msgId = int.tryParse(m['id']?.toString() ?? '0') ?? 0;
+    if (msgId <= 0) return;
+    final original = m['content']?.toString() ?? '';
+    final ctrl = TextEditingController(text: original);
+    final newText = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(AppLocale.tr('Изменить сообщение', 'Edit message')),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLines: 5,
+          minLines: 1,
+          decoration: InputDecoration(
+            hintText: AppLocale.tr('Текст сообщения', 'Message text'),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(AppLocale.tr('Отмена', 'Cancel')),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: Text(AppLocale.tr('Сохранить', 'Save')),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (newText == null || newText == original.trim()) return;
+
+    try {
+      final res = await ApiClient.post(
+        '$baseUrl/pages/messages/edit_message.php',
+        widget.sessionCookie,
+        expectJson: true,
+        body: {
+          'message_id': '$msgId',
+          'content': newText,
+          '_csrf': csrfToken,
+        },
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        if (data['status'] == 'success') {
+          final updatedText = data['message']?['content']?.toString() ?? newText;
+          final idx = messages.indexWhere(
+            (e) => (int.tryParse(e['id']?.toString() ?? '0') ?? 0) == msgId,
+          );
+          if (idx >= 0 && mounted) {
+            setState(() {
+              messages[idx]['content'] = updatedText;
+              messages[idx]['edited'] = true;
+            });
+            _saveChatCache();
+          }
+          return;
+        }
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                data['message']?.toString() ??
+                    AppLocale.tr('Не удалось изменить сообщение', 'Failed to edit message'),
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppLocale.tr('Ошибка: $e', 'Error: $e'))),
+        );
+      }
+    }
+  }
+
+  Future<void> _deleteMessage(int msgId) async {
+    if (msgId <= 0) return;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(AppLocale.tr('Удалить сообщение?', 'Delete message?')),
+        content: Text(
+          AppLocale.tr(
+            'Удалить сообщение у всех участников?',
+            'Delete this message for everyone?',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(AppLocale.tr('Отмена', 'Cancel')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              AppLocale.tr('Удалить', 'Delete'),
+              style: const TextStyle(color: Colors.red),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+
+    try {
+      final res = await ApiClient.post(
+        '$baseUrl/pages/messages/delete_message.php',
+        widget.sessionCookie,
+        expectJson: true,
+        body: {
+          'message_id': '$msgId',
+          '_csrf': csrfToken,
+        },
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        if (data['status'] == 'success') {
+          if (mounted) {
+            setState(() {
+              messages.removeWhere(
+                (m) => (int.tryParse(m['id']?.toString() ?? '0') ?? 0) == msgId,
+              );
+            });
+            _saveChatCache();
+          }
+          return;
+        }
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                data['message']?.toString() ??
+                    AppLocale.tr('Не удалось удалить сообщение', 'Failed to delete message'),
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppLocale.tr('Ошибка: $e', 'Error: $e'))),
+        );
+      }
+    }
+  }
+
   void _onWsEvent(Map<String, dynamic> event) {
     if (!mounted) return;
     final convId = int.tryParse(event['conversation_id']?.toString() ?? '0') ?? 0;
@@ -345,7 +595,7 @@ class ChatScreenState extends State<ChatScreen> {
       final id = int.tryParse(msg['id']?.toString() ?? '0') ?? 0;
       final uid = msg['user_id']?.toString() ?? '';
       _typingPeers.remove(uid);
-      if (messages.any((m) => m['id'] == id)) {
+      if (id > 0 && messages.any((m) => (int.tryParse(m['id']?.toString() ?? '0') ?? 0) == id)) {
         setState(() {});
         return;
       }
@@ -363,7 +613,7 @@ class ChatScreenState extends State<ChatScreen> {
       }
       final dateKey = _dateKeyFromRaw(msg['created_at'] ?? msg['date']);
       setState(() {
-        messages.add({
+        _appendUniqueMessage({
           'id': id,
           'sender': isMine ? '' : (msg['username']?.toString() ?? ''),
           'content': msg['content']?.toString() ?? '',
@@ -372,10 +622,12 @@ class ChatScreenState extends State<ChatScreen> {
           'dateKey': dateKey.isNotEmpty ? dateKey : _dateKeyFromDt(DateTime.now()),
           'isMine': isMine,
           'isRead': msg['is_read'] == true || msg['is_read'] == 1,
+          'edited': (msg['edited_at']?.toString() ?? '').isNotEmpty,
           'senderId': isMine ? '' : uid,
           'senderAvatar': av,
         });
       });
+      _queueVoiceDurationProbes();
       _saveChatCache();
       scrollToBottom();
       if (!isMine) {
@@ -383,6 +635,31 @@ class ChatScreenState extends State<ChatScreen> {
           '$baseUrl/pages/api/mark_read.php?conversation_id=${widget.conversationId}',
           widget.sessionCookie,
         );
+      }
+    } else if (event['type'] == 'message_edited' && event['message'] is Map) {
+      final edited = Map<String, dynamic>.from(event['message'] as Map);
+      final id = int.tryParse(edited['id']?.toString() ?? '0') ?? 0;
+      if (id > 0) {
+        final idx = messages.indexWhere(
+          (m) => (int.tryParse(m['id']?.toString() ?? '0') ?? 0) == id,
+        );
+        if (idx >= 0) {
+          setState(() {
+            messages[idx]['content'] = edited['content']?.toString() ?? '';
+            messages[idx]['edited'] = true;
+          });
+          _saveChatCache();
+        }
+      }
+    } else if (event['type'] == 'message_deleted') {
+      final id = int.tryParse(event['message_id']?.toString() ?? '0') ?? 0;
+      if (id > 0) {
+        setState(() {
+          messages.removeWhere(
+            (m) => (int.tryParse(m['id']?.toString() ?? '0') ?? 0) == id,
+          );
+        });
+        _saveChatCache();
       }
     } else if (event['type'] == 'typing') {
       final uid = event['user_id']?.toString() ?? '';
@@ -593,6 +870,8 @@ class ChatScreenState extends State<ChatScreen> {
           final dateKey = _dateKeyFromRaw(rawAttrDate);
           final isMine = el.classes.contains('my-message');
           final isRead = el.querySelector('.msg-tick.read') != null;
+          final isEdited = el.querySelector('.msg-edited') != null;
+          el.querySelectorAll('.msg-edited').forEach((n) => n.remove());
 
           final senderName =
               el.querySelector('.message-sender-name')?.text.trim() ?? '';
@@ -647,7 +926,7 @@ class ChatScreenState extends State<ChatScreen> {
           final content = el.text.trim();
 
           if (content.isNotEmpty || atts.isNotEmpty) {
-            messages.add({
+            _appendUniqueMessage({
               'id': id,
               'sender': isMine ? '' : senderName,
               'content': content,
@@ -656,6 +935,7 @@ class ChatScreenState extends State<ChatScreen> {
               'dateKey': dateKey,
               'isMine': isMine,
               'isRead': isRead,
+              'edited': isEdited,
               'senderId': isMine ? '' : senderId,
               'senderAvatar': isMine ? '' : senderAvatar,
             });
@@ -672,6 +952,7 @@ class ChatScreenState extends State<ChatScreen> {
     if (mounted) {
       _headerResolved = true;
       setState(() => isLoading = false);
+      _queueVoiceDurationProbes();
       scrollToBottom();
     }
   }
@@ -724,6 +1005,7 @@ class ChatScreenState extends State<ChatScreen> {
           }
           if (added && mounted) {
             setState(() {});
+            _queueVoiceDurationProbes();
             _saveChatCache();
             scrollToBottom();
             ApiClient.get(
@@ -871,7 +1153,7 @@ class ChatScreenState extends State<ChatScreen> {
           final atts = _parseJsonAttachments(msg['attachments']);
           final dKey = _dateKeyFromRaw(msg['created_at'] ?? msg['date']);
           setState(() {
-            messages.add({
+            _appendUniqueMessage({
               'id': int.tryParse(msg['id']?.toString() ?? '0') ?? 0,
               'sender': '',
               'content': msg['content']?.toString() ?? text,
@@ -880,10 +1162,12 @@ class ChatScreenState extends State<ChatScreen> {
               'dateKey': dKey.isNotEmpty ? dKey : _dateKeyFromDt(DateTime.now()),
               'isMine': true,
               'isRead': false,
+              'edited': false,
               'senderId': '',
               'senderAvatar': '',
             });
           });
+          _queueVoiceDurationProbes();
           _saveChatCache();
           scrollToBottom();
         } else if (mounted) {
@@ -913,10 +1197,9 @@ class ChatScreenState extends State<ChatScreen> {
         return;
       }
 
-      if (playingVoiceUrl != null) {
-        await voicePlayer.pause();
-        playingVoiceUrl = null;
-      }
+      if (isVoicePlaying) {
+     await voicePlayer.pause();
+   }
 
       final tempDir = await getTemporaryDirectory();
       final outPath =
@@ -1006,7 +1289,7 @@ class ChatScreenState extends State<ChatScreen> {
           final atts = _parseJsonAttachments(msg['attachments']);
           final dKey = _dateKeyFromRaw(msg['created_at'] ?? msg['date']);
           setState(() {
-            messages.add({
+            _appendUniqueMessage({
               'id': int.tryParse(msg['id']?.toString() ?? '0') ?? 0,
               'sender': '',
               'content': msg['content']?.toString() ?? '',
@@ -1015,10 +1298,13 @@ class ChatScreenState extends State<ChatScreen> {
               'dateKey': dKey.isNotEmpty ? dKey : _dateKeyFromDt(DateTime.now()),
               'isMine': true,
               'isRead': false,
+              'edited': false,
               'senderId': '',
               'senderAvatar': '',
             });
           });
+          _queueVoiceDurationProbes();
+          _saveChatCache();
           scrollToBottom();
         } else if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1103,7 +1389,7 @@ Future<void> _openVideoCirclePicker() async {
           final atts = _parseJsonAttachments(msg['attachments']);
           final dKey = _dateKeyFromRaw(msg['created_at'] ?? msg['date']);
           setState(() {
-            messages.add({
+            _appendUniqueMessage({
               'id': int.tryParse(msg['id']?.toString() ?? '0') ?? 0,
               'sender': '',
               'content': msg['content']?.toString() ?? '',
@@ -1112,10 +1398,12 @@ Future<void> _openVideoCirclePicker() async {
               'dateKey': dKey.isNotEmpty ? dKey : _dateKeyFromDt(DateTime.now()),
               'isMine': true,
               'isRead': false,
+              'edited': false,
               'senderId': '',
               'senderAvatar': '',
             });
           });
+          _saveChatCache();
           scrollToBottom();
         } else if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1144,15 +1432,79 @@ Future<void> _openVideoCirclePicker() async {
     }
   }
 
+  String _fmtVoiceDuration(Duration d) {
+    final total = d.inSeconds < 0 ? 0 : d.inSeconds;
+    return '${total ~/ 60}:${(total % 60).toString().padLeft(2, '0')}';
+  }
+
+  void _queueVoiceDurationProbes() {
+    for (int i = messages.length - 1; i >= 0; i--) {
+      final atts = (messages[i]['attachments'] as List?) ?? [];
+      for (final a in atts) {
+        final t = a['type']?.toString() ?? '';
+        final u = a['url']?.toString() ?? '';
+        if ((t == 'voice' || t == 'audio') &&
+            u.isNotEmpty &&
+            !_voiceDurations.containsKey(u) &&
+            !_voiceProbeQueue.contains(u)) {
+          _voiceProbeQueue.add(u);
+        }
+      }
+    }
+    if (!_probingVoices && _voiceProbeQueue.isNotEmpty) {
+      _runVoiceDurationProbes();
+    }
+  }
+
+  Future<void> _runVoiceDurationProbes() async {
+    if (_probingVoices) return;
+    _probingVoices = true;
+    try {
+      _voiceProbePlayer ??= AudioPlayer();
+      while (_voiceProbeQueue.isNotEmpty && !_disposedChat && mounted) {
+        final url = _voiceProbeQueue.removeAt(0);
+        if (_voiceDurations.containsKey(url)) continue;
+        try {
+          await _voiceProbePlayer!.setSource(UrlSource(Uri.encodeFull(url)));
+          Duration? d = await _voiceProbePlayer!.getDuration();
+          if ((d == null || d == Duration.zero) && !_disposedChat) {
+            try {
+              d = await _voiceProbePlayer!.onDurationChanged
+                  .firstWhere((dur) => dur > Duration.zero)
+                  .timeout(const Duration(seconds: 2));
+            } catch (_) {}
+          }
+          if (d != null && d > Duration.zero) {
+            _voiceDurations[url] = d;
+            if (mounted) setState(() {});
+          }
+        } catch (_) {}
+      }
+    } finally {
+      _probingVoices = false;
+    }
+  }
+
   Future<void> _toggleVoice(String url) async {
     try {
-      if (playingVoiceUrl == url) {
-        await voicePlayer.pause();
-        if (mounted) setState(() => playingVoiceUrl = null);
+      if (activeVoiceUrl == url) {
+        if (isVoicePlaying) {
+          await voicePlayer.pause();
+        } else if (voicePlayer.state == PlayerState.paused) {
+          await voicePlayer.resume();
+        } else {
+          await voicePlayer.play(UrlSource(Uri.encodeFull(url)));
+        }
       } else {
         await voicePlayer.stop();
+        if (mounted) {
+          setState(() {
+            activeVoiceUrl = url;
+            voicePosition = Duration.zero;
+            voiceDuration = _voiceDurations[url] ?? Duration.zero;
+          });
+        }
         await voicePlayer.play(UrlSource(Uri.encodeFull(url)));
-        if (mounted) setState(() => playingVoiceUrl = url);
       }
     } catch (e) {
       if (mounted) {
@@ -1384,6 +1736,7 @@ Future<void> _openVideoCirclePicker() async {
       return Padding(
         padding: const EdgeInsets.only(bottom: 6),
         child: _VideoCirclePlayer(
+          key: ValueKey('vc_$url'),
           videoUrl: url,
           sessionCookie: widget.sessionCookie,
         ),
@@ -1402,37 +1755,102 @@ Future<void> _openVideoCirclePicker() async {
     }
 
     if (type == 'voice' || type == 'audio') {
-      final isPlaying = playingVoiceUrl == url;
-      return InkWell(
-        onTap: () => _toggleVoice(url),
-        child: Container(
-          margin: const EdgeInsets.only(bottom: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: isMine ? mineTextColor.withValues(alpha: 0.14) : Colors.black12,
-            borderRadius: BorderRadius.circular(radius),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
+      final isActive = activeVoiceUrl == url;
+      final isPlaying = isActive && isVoicePlaying;
+      final totalDur = isActive && voiceDuration > Duration.zero
+          ? voiceDuration
+          : (_voiceDurations[url] ?? Duration.zero);
+      final curPos = isActive ? voicePosition : Duration.zero;
+      final maxMs = totalDur.inMilliseconds > 0
+          ? totalDur.inMilliseconds.toDouble()
+          : 1.0;
+      final curMs = curPos.inMilliseconds.toDouble().clamp(0.0, maxMs);
+      final fgColor = isMine ? mineTextColor : accent;
+      final subColor = isMine
+          ? mineTextColor.withValues(alpha: 0.78)
+          : Colors.grey;
+      final timeLabel = (isActive && (isPlaying || curPos > Duration.zero) && totalDur > Duration.zero)
+          ? '${_fmtVoiceDuration(curPos)} / ${_fmtVoiceDuration(totalDur)}'
+          : (totalDur > Duration.zero
+              ? _fmtVoiceDuration(totalDur)
+              : (type == 'voice' ? AppLocale.tr('Голосовое', 'Voice') : name));
+
+      return Container(
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.fromLTRB(8, 6, 12, 6),
+        constraints: const BoxConstraints(minWidth: 190, maxWidth: 250),
+        decoration: BoxDecoration(
+          color: isMine ? mineTextColor.withValues(alpha: 0.14) : Colors.black12,
+          borderRadius: BorderRadius.circular(radius),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: () => _toggleVoice(url),
+              child: Icon(
                 isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
-                color: isMine ? mineTextColor : accent,
-                size: 28,
+                color: fgColor,
+                size: 34,
               ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  type == 'voice' ? AppLocale.tr('Голосовое сообщение', 'Voice message') : name,
-                  style: TextStyle(
-                    color: isMine ? mineTextColor : null,
-                    fontWeight: FontWeight.w500,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (type == 'audio' && name.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: isMine ? mineTextColor : null,
+                        ),
+                      ),
+                    ),
+                  SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 3,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 5,
+                        disabledThumbRadius: 4,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(overlayRadius: 10),
+                      activeTrackColor: fgColor,
+                      inactiveTrackColor: fgColor.withValues(alpha: 0.28),
+                      disabledActiveTrackColor: fgColor.withValues(alpha: 0.65),
+                      disabledInactiveTrackColor: fgColor.withValues(alpha: 0.28),
+                      thumbColor: fgColor,
+                      disabledThumbColor: fgColor.withValues(alpha: 0.7),
+                    ),
+                    child: Slider(
+                      value: totalDur.inMilliseconds > 0 ? curMs : 0.0,
+                      min: 0.0,
+                      max: maxMs,
+                      onChanged: isActive && totalDur.inMilliseconds > 0
+                          ? (v) => voicePlayer.seek(Duration(milliseconds: v.round()))
+                          : null,
+                    ),
                   ),
-                  overflow: TextOverflow.ellipsis,
-                ),
+                  Text(
+                    timeLabel,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: subColor,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       );
     }
@@ -1642,12 +2060,17 @@ Future<void> _openVideoCirclePicker() async {
                               final showDateBadge =
                                   dateKey.isNotEmpty && dateKey != prevKey;
 
+                              final msgId = int.tryParse(m['id']?.toString() ?? '0') ?? 0;
                               final isMine = m['isMine'] == true;
                               final isRead = m['isRead'] == true;
+                              final isEdited = m['edited'] == true;
                               final atts = (m['attachments'] as List?) ?? [];
                               final senderName = m['sender']?.toString() ?? '';
                               final senderId = m['senderId']?.toString() ?? '';
                               final senderAvatar = m['senderAvatar']?.toString() ?? '';
+                              final isStandaloneCircle = atts.length == 1 &&
+                                  atts[0]['type'] == 'video_circle' &&
+                                  (m['content'] as String).trim().isEmpty;
 
                               return Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1674,47 +2097,50 @@ Future<void> _openVideoCirclePicker() async {
                                         ? Alignment.centerRight
                                         : Alignment.centerLeft,
                                     child: GestureDetector(
-                                      onLongPress: () {
-                                        final txt = (m['content'] as String).trim();
-                                        if (txt.isEmpty) return;
-                                        Clipboard.setData(ClipboardData(text: txt));
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          SnackBar(
-                                            content: Text(AppLocale.tr('Текст скопирован', 'Text copied')),
-                                            duration: const Duration(seconds: 2),
-                                          ),
-                                        );
-                                      },
+                                      onLongPress: () => _showMessageActions(m),
                                       child: Container(
                                       key: _searchMatches.contains(index)
                                           ? _msgKeys.putIfAbsent(index, () => GlobalKey())
                                           : null,
-                                      margin: const EdgeInsets.only(bottom: 8),
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 12, vertical: 8),
+                                      margin: const EdgeInsets.only(bottom: 5),
+                                      padding: isStandaloneCircle
+                                          ? EdgeInsets.zero
+                                          : const EdgeInsets.symmetric(
+                                              horizontal: 10, vertical: 6),
                                       constraints: BoxConstraints(
                                         maxWidth:
-                                            MediaQuery.of(context).size.width * 0.78,
+                                            MediaQuery.of(context).size.width * 0.72,
                                       ),
-                                      decoration: BoxDecoration(
-                                        color: isMine
-                                            ? accent
-                                            : Theme.of(context).cardColor,
-                                        borderRadius: BorderRadius.circular(radius),
-                                        border: (_isSearching &&
-                                                _searchMatches.isNotEmpty &&
-                                                _searchMatches[_currentMatchPos] == index)
-                                            ? Border.all(color: Colors.amberAccent, width: 2)
-                                            : null,
-                                      ),
+                                      decoration: isStandaloneCircle
+                                          ? null
+                                          : BoxDecoration(
+                                              color: isMine
+                                                  ? accent
+                                                  : Theme.of(context).cardColor,
+                                              borderRadius: BorderRadius.circular(radius),
+                                              border: (_isSearching &&
+                                                      _searchMatches.isNotEmpty &&
+                                                      _searchMatches[_currentMatchPos] == index)
+                                                  ? Border.all(color: Colors.amberAccent, width: 2)
+                                                  : null,
+                                            ),
                                       child: Column(
                                         crossAxisAlignment: isMine
                                             ? CrossAxisAlignment.end
                                             : CrossAxisAlignment.start,
                                         children: [
                                           if (!isMine && senderName.isNotEmpty)
-                                            Padding(
-                                              padding: const EdgeInsets.only(bottom: 4),
+                                            Container(
+                                              margin: const EdgeInsets.only(bottom: 4),
+                                              padding: isStandaloneCircle
+                                                  ? const EdgeInsets.symmetric(horizontal: 8, vertical: 3)
+                                                  : EdgeInsets.zero,
+                                              decoration: isStandaloneCircle
+                                                  ? BoxDecoration(
+                                                      color: Colors.black.withValues(alpha: 0.45),
+                                                      borderRadius: BorderRadius.circular(12),
+                                                    )
+                                                  : null,
                                               child: Row(
                                                 mainAxisSize: MainAxisSize.min,
                                                 children: [
@@ -1741,7 +2167,7 @@ Future<void> _openVideoCirclePicker() async {
                                                         style: TextStyle(
                                                           fontSize: 11,
                                                           fontWeight: FontWeight.bold,
-                                                          color: accent,
+                                                          color: isStandaloneCircle ? Colors.white : accent,
                                                         ),
                                                         overflow:
                                                             TextOverflow.ellipsis,
@@ -1751,49 +2177,180 @@ Future<void> _openVideoCirclePicker() async {
                                                 ],
                                               ),
                                             ),
-                                          for (final att in atts)
-                                            _buildAttachment(
-                                              Map<String, String>.from(att),
-                                              isMine,
-                                              accent,
-                                              mineTextColor,
-                                              radius,
-                                            ),
-                                          if ((m['content'] as String).isNotEmpty)
-                                            _buildMessageText(
-                                              m['content'].toString(),
-                                              isMine,
-                                              mineTextColor,
-                                            ),
-                                          const SizedBox(height: 2),
-                                          Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Text(
-                                                m['time'],
-                                                style: TextStyle(
-                                                  fontSize: 10,
-                                                  color: isMine
-                                                      ? mineTextColor.withValues(
-                                                          alpha: 0.72)
-                                                      : Colors.grey,
+                                          if (isStandaloneCircle)
+                                            Stack(
+                                              children: [
+                                                _VideoCirclePlayer(
+                                                  key: ValueKey('vc_${atts[0]['url']}'),
+                                                  videoUrl: atts[0]['url']?.toString() ?? '',
+                                                  sessionCookie: widget.sessionCookie,
+                                                  onDelete: (isMine && msgId > 0)
+                                                      ? () => _deleteMessage(msgId)
+                                                      : null,
                                                 ),
-                                              ),
-                                              if (isMine) ...[
-                                                const SizedBox(width: 4),
-                                                Text(
-                                                  isRead ? '✓✓' : '✓',
-                                                  style: TextStyle(
-                                                    fontSize: 10,
-                                                    color: isRead
-                                                        ? Colors.lightBlueAccent
-                                                        : mineTextColor.withValues(
-                                                            alpha: 0.72),
+                                                Positioned(
+                                                  right: 4,
+                                                  bottom: 2,
+                                                  child: Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: Colors.black.withValues(alpha: 0.55),
+                                                      borderRadius: BorderRadius.circular(10),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Text(
+                                                          m['time'],
+                                                          style: const TextStyle(
+                                                            fontSize: 10,
+                                                            color: Colors.white,
+                                                          ),
+                                                        ),
+                                                        if (isMine) ...[
+                                                          const SizedBox(width: 4),
+                                                          Text(
+                                                            isRead ? '✓✓' : '✓',
+                                                            style: TextStyle(
+                                                              fontSize: 10,
+                                                              color: isRead
+                                                                  ? Colors.lightBlueAccent
+                                                                  : Colors.white70,
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ],
+                                                    ),
                                                   ),
                                                 ),
                                               ],
-                                            ],
-                                          ),
+                                            )
+                                          else ...[
+                                            for (final att in atts)
+                                              _buildAttachment(
+                                                Map<String, String>.from(att),
+                                                isMine,
+                                                accent,
+                                                mineTextColor,
+                                                radius,
+                                              ),
+                                            if ((m['content'] as String).isNotEmpty)
+                                              _buildMessageText(
+                                                m['content'].toString(),
+                                                isMine,
+                                                mineTextColor,
+                                              ),
+                                            const SizedBox(height: 1),
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                if (isEdited) ...[
+                                                  Text(
+                                                    AppLocale.tr('изм. ', 'edited '),
+                                                    style: TextStyle(
+                                                      fontSize: 10,
+                                                      fontStyle: FontStyle.italic,
+                                                      color: isMine
+                                                          ? mineTextColor.withValues(alpha: 0.72)
+                                                          : Colors.grey,
+                                                    ),
+                                                  ),
+                                                ],
+                                                Text(
+                                                  m['time'],
+                                                  style: TextStyle(
+                                                    fontSize: 10,
+                                                    color: isMine
+                                                        ? mineTextColor.withValues(
+                                                            alpha: 0.72)
+                                                        : Colors.grey,
+                                                  ),
+                                                ),
+                                                if (isMine) ...[
+                                                  const SizedBox(width: 4),
+                                                  Text(
+                                                    isRead ? '✓✓' : '✓',
+                                                    style: TextStyle(
+                                                      fontSize: 10,
+                                                      color: isRead
+                                                          ? Colors.lightBlueAccent
+                                                          : mineTextColor.withValues(
+                                                              alpha: 0.72),
+                                                    ),
+                                                  ),
+                                                  if (msgId > 0) ...[
+                                                    const SizedBox(width: 4),
+                                                    PopupMenuButton<String>(
+                                                      padding: EdgeInsets.zero,
+                                                      tooltip: AppLocale.tr('Действия', 'Actions'),
+                                                      child: Padding(
+                                                        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                                                        child: Icon(
+                                                          Icons.more_horiz,
+                                                          size: 15,
+                                                          color: mineTextColor.withValues(alpha: 0.82),
+                                                        ),
+                                                      ),
+                                                      onSelected: (act) {
+                                                        if (act == 'edit') {
+                                                          _showEditMessageDialog(m);
+                                                        } else if (act == 'delete') {
+                                                          _deleteMessage(msgId);
+                                                        } else if (act == 'copy') {
+                                                          final txt = (m['content']?.toString() ?? '').trim();
+                                                          if (txt.isNotEmpty) {
+                                                            Clipboard.setData(ClipboardData(text: txt));
+                                                            ScaffoldMessenger.of(context).showSnackBar(
+                                                              SnackBar(
+                                                                content: Text(AppLocale.tr('Текст скопирован', 'Text copied')),
+                                                                duration: const Duration(seconds: 2),
+                                                              ),
+                                                            );
+                                                          }
+                                                        }
+                                                      },
+                                                      itemBuilder: (_) => [
+                                                        if ((m['content']?.toString() ?? '').trim().isNotEmpty)
+                                                          PopupMenuItem(
+                                                            value: 'copy',
+                                                            child: Row(
+                                                              children: [
+                                                                const Icon(Icons.copy, size: 18),
+                                                                const SizedBox(width: 8),
+                                                                Text(AppLocale.tr('Копировать', 'Copy')),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        PopupMenuItem(
+                                                          value: 'edit',
+                                                          child: Row(
+                                                            children: [
+                                                              const Icon(Icons.edit_outlined, size: 18),
+                                                              const SizedBox(width: 8),
+                                                              Text(AppLocale.tr('Изменить', 'Edit')),
+                                                            ],
+                                                          ),
+                                                        ),
+                                                        PopupMenuItem(
+                                                          value: 'delete',
+                                                          child: Row(
+                                                            children: [
+                                                              const Icon(Icons.delete_outline, size: 18, color: Colors.red),
+                                                              const SizedBox(width: 8),
+                                                              Text(
+                                                                AppLocale.tr('Удалить', 'Delete'),
+                                                                style: const TextStyle(color: Colors.red),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ],
+                                                ],
+                                              ],
+                                            ),
+                                          ],
                                         ],
                                       ),
                                     ),
@@ -1947,10 +2504,13 @@ Future<void> _openVideoCirclePicker() async {
 class _VideoCirclePlayer extends StatefulWidget {
   final String videoUrl;
   final String sessionCookie;
+  final VoidCallback? onDelete;
 
   const _VideoCirclePlayer({
+    super.key,
     required this.videoUrl,
     required this.sessionCookie,
+    this.onDelete,
   });
 
   @override
@@ -1958,34 +2518,171 @@ class _VideoCirclePlayer extends StatefulWidget {
 }
 
 class _VideoCirclePlayerState extends State<_VideoCirclePlayer> {
-  late final VideoPlayerController _controller;
+  static final Map<String, File> _localCache = {};
+  VideoPlayerController? _controller;
+  File? _localFile;
   bool _initialized = false;
   bool _hasError = false;
+  bool _isSaving = false;
+  Duration _pausedPosition = Duration.zero;
 
   @override
   void initState() {
     super.initState();
-    _controller = VideoPlayerController.networkUrl(
-      Uri.parse(widget.videoUrl),
-      httpHeaders: {'Cookie': ApiClient.withTimezoneCookie(widget.sessionCookie)},
-    )
-      ..setLooping(true)
-      ..initialize().then((_) {
-        if (mounted) setState(() => _initialized = true);
-      }).catchError((_) {
-        if (mounted) setState(() => _hasError = true);
-      });
-    _controller.addListener(_onTick);
+    _initController();
+  }
+
+  String _extFromUrl(String url) {
+    final path = Uri.tryParse(url)?.path.toLowerCase() ?? '';
+    for (final e in ['.mp4', '.webm', '.mov', '.mkv']) {
+      if (path.endsWith(e)) return e;
+    }
+    return '.mp4';
+  }
+
+  Future<File?> _ensureLocalCircleFile() async {
+    final cachedMem = _localCache[widget.videoUrl];
+    if (cachedMem != null && await cachedMem.exists()) return cachedMem;
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final key = widget.videoUrl.hashCode.toUnsigned(32).toRadixString(16);
+      final file = File('${tempDir.path}/vb_circle_$key${_extFromUrl(widget.videoUrl)}');
+      if (await file.exists() && await file.length() > 0) {
+        _localCache[widget.videoUrl] = file;
+        return file;
+      }
+      final res = await ApiClient.get(widget.videoUrl, widget.sessionCookie);
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        await file.writeAsBytes(res.bodyBytes, flush: true);
+        _localCache[widget.videoUrl] = file;
+        return file;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _initController() async {
+    try {
+      final local = await _ensureLocalCircleFile();
+      if (!mounted) return;
+      _localFile = local;
+      final ctrl = local != null
+          ? VideoPlayerController.file(local)
+          : VideoPlayerController.networkUrl(
+              Uri.parse(widget.videoUrl),
+              httpHeaders: {'Cookie': ApiClient.withTimezoneCookie(widget.sessionCookie)},
+            );
+      _controller = ctrl;
+      ctrl.addListener(_onTick);
+      await ctrl.setLooping(true);
+      await ctrl.initialize();
+      if (mounted) setState(() => _initialized = true);
+    } catch (_) {
+      if (mounted) setState(() => _hasError = true);
+    }
   }
 
   void _onTick() {
     if (mounted) setState(() {});
   }
 
+  Future<void> _togglePlayPause() async {
+    final ctrl = _controller;
+    if (ctrl == null || !_initialized) return;
+    if (ctrl.value.isPlaying) {
+      _pausedPosition = ctrl.value.position;
+      await ctrl.pause();
+      if (mounted) setState(() {});
+    } else {
+      final dur = ctrl.value.duration;
+      if (_pausedPosition > Duration.zero &&
+          dur > Duration.zero &&
+          _pausedPosition < dur) {
+        final diff = (ctrl.value.position - _pausedPosition).abs();
+        if (diff > const Duration(milliseconds: 250)) {
+          await ctrl.seekTo(_pausedPosition);
+        }
+      }
+      _pausedPosition = Duration.zero;
+      await ctrl.play();
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _downloadCircle() async {
+    if (_isSaving) return;
+    setState(() => _isSaving = true);
+    try {
+      List<int>? bytes;
+      if (_localFile != null && await _localFile!.exists()) {
+        bytes = await _localFile!.readAsBytes();
+      } else {
+        final res = await ApiClient.get(widget.videoUrl, widget.sessionCookie);
+        if (res.statusCode == 200) bytes = res.bodyBytes;
+      }
+      if (bytes == null || bytes.isEmpty) {
+        throw Exception(AppLocale.tr('Не удалось загрузить видео', 'Download failed'));
+      }
+      final urlName = Uri.decodeFull(widget.videoUrl.split('/').last.split('?').first);
+      final fileName = urlName.isNotEmpty
+          ? urlName
+          : 'circle_${DateTime.now().millisecondsSinceEpoch}${_extFromUrl(widget.videoUrl)}';
+      await ApiClient.saveMediaToGallery(fileName, bytes, isVideo: true);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(AppLocale.tr('Кружок сохранён в галерею', 'Video note saved to gallery')),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppLocale.tr('Ошибка сохранения: $e', 'Save error: $e'))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  Future<void> _showCircleMenu() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.download_rounded),
+              title: Text(AppLocale.tr('Сохранить кружок в галерею', 'Save video note to gallery')),
+              onTap: () {
+                Navigator.pop(ctx);
+                _downloadCircle();
+              },
+            ),
+            if (widget.onDelete != null)
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: Colors.red),
+                title: Text(
+                  AppLocale.tr('Удалить', 'Delete'),
+                  style: const TextStyle(color: Colors.red),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  widget.onDelete!();
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
-    _controller.removeListener(_onTick);
-    _controller.dispose();
+    _controller?.removeListener(_onTick);
+    _controller?.dispose();
     super.dispose();
   }
 
@@ -1993,8 +2690,8 @@ class _VideoCirclePlayerState extends State<_VideoCirclePlayer> {
   Widget build(BuildContext context) {
     if (_hasError) {
       return Container(
-        width: 180,
-        height: 180,
+        width: 192,
+        height: 192,
         decoration: const BoxDecoration(
           shape: BoxShape.circle,
           color: Colors.black26,
@@ -2005,10 +2702,10 @@ class _VideoCirclePlayerState extends State<_VideoCirclePlayer> {
       );
     }
 
-    if (!_initialized) {
+    if (!_initialized || _controller == null) {
       return Container(
-        width: 180,
-        height: 180,
+        width: 192,
+        height: 192,
         decoration: const BoxDecoration(
           shape: BoxShape.circle,
           color: Colors.black26,
@@ -2017,56 +2714,83 @@ class _VideoCirclePlayerState extends State<_VideoCirclePlayer> {
       );
     }
 
-    final size = _controller.value.size;
-    final durMs = _controller.value.duration.inMilliseconds;
-    final posMs = _controller.value.position.inMilliseconds;
+    final ctrl = _controller!;
+    final size = ctrl.value.size;
+    final durMs = ctrl.value.duration.inMilliseconds;
+    final posMs = ctrl.value.position.inMilliseconds;
     final progress = durMs > 0 ? (posMs / durMs).clamp(0.0, 1.0) : 0.0;
 
     return GestureDetector(
-      onTap: () {
-        setState(() {
-          _controller.value.isPlaying ? _controller.pause() : _controller.play();
-        });
-      },
+      onTap: _togglePlayPause,
+      onLongPress: _showCircleMenu,
       child: SizedBox(
-        width: 180,
-        height: 180,
+        width: 192,
+        height: 192,
         child: Stack(
           alignment: Alignment.center,
           children: [
             ClipOval(
               child: SizedBox(
-                width: 176,
-                height: 176,
+                width: 186,
+                height: 186,
                 child: FittedBox(
                   fit: BoxFit.cover,
                   child: SizedBox(
-                    width: size.width > 0 ? size.width : 176,
-                    height: size.height > 0 ? size.height : 176,
-                    child: VideoPlayer(_controller),
+                    width: size.width > 0 ? size.width : 186,
+                    height: size.height > 0 ? size.height : 186,
+                    child: VideoPlayer(ctrl),
                   ),
                 ),
               ),
             ),
-            if (_controller.value.isPlaying)
+            if (ctrl.value.isPlaying)
               IgnorePointer(
                 child: SizedBox(
-                  width: 180,
-                  height: 180,
+                  width: 192,
+                  height: 192,
                   child: CircularProgressIndicator(
                     value: progress,
                     strokeWidth: 3,
-                    color: Colors.white.withValues(alpha: 0.85),
+                    color: Colors.white.withValues(alpha: 0.88),
                     backgroundColor: Colors.white12,
                   ),
                 ),
               ),
-            if (!_controller.value.isPlaying)
+            if (!ctrl.value.isPlaying)
               const CircleAvatar(
                 radius: 26,
                 backgroundColor: Colors.black54,
                 child: Icon(Icons.play_arrow, color: Colors.white, size: 32),
               ),
+            Positioned(
+              top: 4,
+              right: 4,
+              child: Material(
+                color: Colors.black54,
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: _isSaving ? null : _downloadCircle,
+                  child: Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: _isSaving
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(
+                            Icons.download_rounded,
+                            color: Colors.white,
+                            size: 16,
+                          ),
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
       ),

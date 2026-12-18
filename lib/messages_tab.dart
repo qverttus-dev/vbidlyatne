@@ -4,6 +4,7 @@ import 'package:html/parser.dart' as html_parser;
 import 'app_config.dart';
 import 'chat_screen.dart';
 import 'feed_tab.dart';
+import 'settings_screen.dart';
 
 class MessagesTab extends StatefulWidget {
   final String sessionCookie;
@@ -19,14 +20,29 @@ class MessagesTabState extends State<MessagesTab> {
   List<dynamic> conversations = [];
   bool isLoading = true;
   Map<int, String> drafts = {};
+  List<int> pinnedIds = [];
+  Set<int> mutedIds = {};
 
   @override
   void initState() {
     super.initState();
+    _loadPrefsFlags();
     loadConversations();
   }
 
+  Future<void> _loadPrefsFlags() async {
+    final p = await NotificationService.instance.getPinnedConversationIds();
+    final m = await NotificationService.instance.getMutedConversationIds();
+    if (mounted) {
+      setState(() {
+        pinnedIds = p;
+        mutedIds = m;
+      });
+    }
+  }
+
   Future<void> loadConversations() async {
+    await _loadPrefsFlags();
     if (conversations.isEmpty) {
       final cached = await OfflineCache.read('messages_conversations');
       final loadedDrafts = await ChatDrafts.getAllDrafts();
@@ -93,30 +109,102 @@ class MessagesTabState extends State<MessagesTab> {
     );
   }
 
+  Future<void> _showConversationActions(int convId, String title) async {
+    if (convId <= 0) return;
+    final isPinned = pinnedIds.contains(convId);
+    final isMuted = mutedIds.contains(convId);
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+              child: EmojiText(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: Icon(isPinned ? Icons.push_pin : Icons.push_pin_outlined),
+              title: Text(
+                isPinned
+                    ? AppLocale.tr('Открепить чат', 'Unpin chat')
+                    : AppLocale.tr('Закрепить чат', 'Pin chat'),
+              ),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await NotificationService.instance.togglePinConversation(convId);
+                await _loadPrefsFlags();
+              },
+            ),
+            ListTile(
+              leading: Icon(
+                isMuted
+                    ? Icons.notifications_active_outlined
+                    : Icons.notifications_off_outlined,
+              ),
+              title: Text(
+                isMuted
+                    ? AppLocale.tr('Включить уведомления', 'Unmute notifications')
+                    : AppLocale.tr('Заглушить уведомления', 'Mute notifications'),
+              ),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await NotificationService.instance.toggleMuteConversation(convId);
+                await _loadPrefsFlags();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: Listenable.merge([AppLocale.langNotifier, AppLocale.brailleNotifier, AppEmojiConfig.setNotifier]),
       builder: (context, _) {
+        final orderedConvs = <dynamic>[];
+        if (conversations.isNotEmpty) {
+          for (final pid in pinnedIds) {
+            for (final c in conversations) {
+              final cid = int.tryParse(c['id']?.toString() ?? '0') ?? 0;
+              if (cid == pid) orderedConvs.add(c);
+            }
+          }
+          for (final c in conversations) {
+            final cid = int.tryParse(c['id']?.toString() ?? '0') ?? 0;
+            if (!pinnedIds.contains(cid)) orderedConvs.add(c);
+          }
+        }
+
         Widget body;
         if (isLoading) {
           body = const Center(child: CircularProgressIndicator());
-        } else if (conversations.isEmpty) {
+        } else if (orderedConvs.isEmpty) {
           body = Center(child: Text(AppLocale.tr('У вас пока нет диалогов', 'No chats yet')));
         } else {
           body = RefreshIndicator(
             onRefresh: loadConversations,
             child: ListView.separated(
-              itemCount: conversations.length,
+              itemCount: orderedConvs.length,
               separatorBuilder: (ctx, idx) => const Divider(height: 1),
               itemBuilder: (context, index) {
-                final conv = conversations[index];
+                final conv = orderedConvs[index];
                 final title = getChatTitle(conv);
                 final isGroup = conv['type']?.toString() == 'group';
                 final av = fixUrl(conv['display_avatar']?.toString() ?? conv['other_avatar']?.toString());
                 final unread = int.tryParse(conv['unread_count']?.toString() ?? '0') ?? 0;
                 final convId = int.tryParse(conv['id']?.toString() ?? '0') ?? 0;
                 final draftText = (drafts[convId] ?? '').trim();
+                final isPinned = pinnedIds.contains(convId);
+                final isMuted = mutedIds.contains(convId);
 
                 return ListTile(
                   leading: GestureDetector(
@@ -130,11 +218,21 @@ class MessagesTabState extends State<MessagesTab> {
                       isGroup: isGroup,
                     ),
                   ),
-                  title: EmojiText(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  title: Row(
+                    children: [
+                      Expanded(
+                        child: EmojiText(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      if (isMuted) ...[
+                        const SizedBox(width: 4),
+                        const Icon(Icons.notifications_off, size: 15, color: Colors.grey),
+                      ],
+                    ],
                   ),
                   subtitle: draftText.isNotEmpty
                       ? Text.rich(
@@ -164,26 +262,36 @@ class MessagesTabState extends State<MessagesTab> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Text(conv['last_message_time']?.toString() ?? '',
-                      style: const TextStyle(fontSize: 11)),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (isPinned) ...[
+                        const Icon(Icons.push_pin, size: 13, color: Colors.grey),
+                        const SizedBox(width: 4),
+                      ],
+                      Text(conv['last_message_time']?.toString() ?? '',
+                          style: const TextStyle(fontSize: 11)),
+                    ],
+                  ),
                   if (unread > 0) ...[
                     const SizedBox(height: 4),
                     CircleAvatar(
                       radius: 10,
-                      backgroundColor: Colors.red,
+                      backgroundColor: isMuted ? Colors.grey : Colors.red,
                       child: Text('$unread',
                           style: const TextStyle(fontSize: 10, color: Colors.white)),
                     ),
                   ],
                 ],
               ),
+              onLongPress: convId > 0 ? () => _showConversationActions(convId, title) : null,
               onTap: () async {
                 await Navigator.push(
                   context,
                   MaterialPageRoute(
                     builder: (ctx) => ChatScreen(
                    sessionCookie: widget.sessionCookie,
-                   conversationId: int.tryParse(conv['id']?.toString() ?? '0') ?? 0,
+                   conversationId: convId,
                    title: title,
                    initialAvatarUrl: av,
                    isGroupChat: isGroup,
